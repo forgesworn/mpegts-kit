@@ -34,6 +34,7 @@ impl Pid {
     pub const NULL: Self = NULL_PID;
 
     /// Constructs a PID if `raw <= 0x1fff`.
+    #[inline]
     #[must_use]
     pub const fn new(raw: u16) -> Option<Self> {
         if raw <= MAX_PID {
@@ -50,6 +51,7 @@ impl Pid {
     }
 
     /// Returns the numeric PID in `0..=0x1fff`.
+    #[inline]
     #[must_use]
     pub const fn as_u16(self) -> u16 {
         self.0
@@ -74,12 +76,14 @@ impl ContinuityCounter {
     }
 
     /// Returns the counter value in `0..=15`.
+    #[inline]
     #[must_use]
     pub const fn as_u8(self) -> u8 {
         self.0
     }
 
     /// Returns the next counter modulo 16.
+    #[inline]
     #[must_use]
     pub const fn next(self) -> Self {
         Self((self.0 + 1) & 0x0f)
@@ -292,6 +296,7 @@ pub struct PacketHeader {
 
 impl PacketHeader {
     /// Convenience constructor with default zeroed flags and counter for `pid`.
+    #[inline]
     #[must_use]
     pub const fn new(pid: Pid) -> Self {
         Self {
@@ -304,6 +309,7 @@ impl PacketHeader {
         }
     }
 
+    #[inline]
     const fn encode(self, pusi: bool, has_adaptation: bool, has_payload: bool) -> [u8; 4] {
         let pid = self.pid.as_u16();
         let afc = ((has_adaptation as u8) << 1) | (has_payload as u8);
@@ -615,11 +621,21 @@ pub fn write_pes_start(
 /// Appends a PES continuation packet (`1..=184` payload bytes) directly onto `out` without an
 /// intermediate `[0u8; 188]` copy. `out` is left untouched on error.
 #[cfg(feature = "alloc")]
+#[inline]
 pub fn push_pes_continuation(
     out: &mut Vec<u8>,
     header: PacketHeader,
     payload: &[u8],
 ) -> Result<(), WriteError> {
+    if payload.len() == 184 {
+        let hdr = header.encode(false, false, true);
+        if out.capacity().saturating_sub(out.len()) < TS_PACKET_SIZE {
+            out.reserve(TS_PACKET_SIZE);
+        }
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(payload);
+        return Ok(());
+    }
     if payload.is_empty() || payload.len() > 184 {
         return Err(WriteError::InvalidPayloadLength);
     }
@@ -643,6 +659,7 @@ pub fn push_pes_continuation(
 /// Appends a PES start packet (`PUSI = 1`) directly onto `out` without an intermediate `[0u8; 188]`
 /// copy. `out` is left untouched on error.
 #[cfg(feature = "alloc")]
+#[inline]
 pub fn push_pes_start(
     out: &mut Vec<u8>,
     header: PacketHeader,
