@@ -337,7 +337,8 @@ fn deferred_bounded_pes_flushes_on_next_pusi_or_finish() {
         .unwrap();
     assert!(out.is_empty());
 
-    // Multi-packet bounded PES on same PID flushes the first bounded PES, then buffers until finish.
+    // Multi-packet bounded PES on same PID flushes the deferred single-packet PES at PUSI,
+    // then flushes immediately when its own final continuation packet completes.
     let mut two_pkt = Vec::new();
     two_pkt.extend_from_slice(&pes_start_pkt(pid, 1, 0xc0, 20, &[5, 6, 7, 8, 9, 10]));
     two_pkt.extend_from_slice(&pes_cont_pkt(pid, 2, &[11, 12, 13, 14, 15, 16]));
@@ -349,7 +350,27 @@ fn deferred_bounded_pes_flushes_on_next_pusi_or_finish() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(out, vec![vec![1, 2, 3, 4]]);
+    assert_eq!(
+        out,
+        vec![
+            vec![1, 2, 3, 4],
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        ]
+    );
+
+    // Another single-packet bounded PES stays buffered until finish().
+    demux
+        .push(
+            &pes_start_pkt(pid, 3, 0xc0, 10, &[17, 18]),
+            |ev| -> Result<(), ()> {
+                if let DemuxEvent::Pes(p) = ev {
+                    out.push(p.data.to_vec());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(out.len(), 2);
 
     let rep = demux
         .finish(true, |ev| -> Result<(), ()> {
@@ -365,6 +386,7 @@ fn deferred_bounded_pes_flushes_on_next_pusi_or_finish() {
         vec![
             vec![1, 2, 3, 4],
             vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            vec![17, 18],
         ]
     );
 

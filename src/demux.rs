@@ -32,7 +32,8 @@ pub struct DemuxConfig {
     pub max_pending_pes_bytes: usize,
     /// Maximum allocation capacity retained in the internal reusable buffer pool (`512 KiB` default).
     pub max_reusable_pes_capacity: usize,
-    /// Hold completed bounded PES packets until the next `PUSI = 1` on that PID or [`Demuxer::finish`].
+    /// Hold single-packet completed bounded PES headers (`PUSI = 1`) until the next `PUSI = 1`
+    /// on that PID or [`Demuxer::finish`]; multi-packet continuations still flush on completion.
     pub defer_bounded_pes_flush: bool,
 }
 
@@ -925,7 +926,7 @@ impl Demuxer {
             };
             open.buf.extend_from_slice(bytes);
             open.reserved = new_reserved;
-            if !self.config.defer_bounded_pes_flush && open.expected == Some(open.buf.len()) {
+            if open.expected == Some(open.buf.len()) {
                 state.pes.take()
             } else {
                 None
