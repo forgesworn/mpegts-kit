@@ -1,0 +1,22 @@
+[package]
+name = "mpegts-kit"
+version = "0.1.0"
+authors = ["TheCryptoDonkey"]
+edition = "2024"
+rust-version = "1.94"
+description = "Sans-IO bounded MPEG-TS demuxer and zero-allocation 188-byte packet writer for live media"
+license = "MIT"
+repository = "https://github.com/forgesworn/mpegts-kit"
+publish = false
+
+[features]
+default = ["alloc"]
+alloc = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"

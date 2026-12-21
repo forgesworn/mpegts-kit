@@ -1,0 +1,229 @@
+//! Push demuxer tests covering sync recovery, bounds enforcement, and multi-packet PSI.
+#![cfg(feature = "alloc")]
+
+use mpegts_kit::{
+    DemuxConfig, DemuxError, DemuxEvent, Demuxer, PacketHeader, PatEntry, PesHeader, Pid,
+    PmtStream, StreamId, StreamType, TS_PACKET_SIZE, Timestamp, write_null_packet, write_pat,
+    write_pes_continuation, write_pes_start, write_pmt,
+};
+
+fn build_tables(pid: Pid, stream_type: StreamType) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(TS_PACKET_SIZE * 2);
+    let mut pkt = [0u8; TS_PACKET_SIZE];
+    let pmt_pid = Pid::new(0x1000).unwrap();
+    write_pat(
+        &mut pkt,
+        PacketHeader::new(Pid::PAT),
+        1,
+        0,
+        &[PatEntry {
+            program_number: 1,
+            pid: pmt_pid,
+        }],
+    )
+    .unwrap();
+    wire.extend_from_slice(&pkt);
+    let desc: &[u8] = match stream_type {
+        StreamType::Opus => &[0x05, 4, b'O', b'p', b'u', b's'],
+        StreamType::Av1 => &[0x05, 4, b'A', b'V', b'0', b'1'],
+        _ => &[],
+    };
+    write_pmt(
+        &mut pkt,
+        PacketHeader::new(pmt_pid),
+        1,
+        0,
+        Some(pid),
+        &[PmtStream::new(stream_type, pid, desc)],
+    )
+    .unwrap();
+    wire.extend_from_slice(&pkt);
+    wire
+}
+
+fn pes_start_pkt(pid: Pid, cc: u8, stream_id: u8, declared_len: u16, payload: &[u8]) -> [u8; 188] {
+    let mut hdr = PacketHeader::new(pid);
+    hdr.continuity_counter = mpegts_kit::ContinuityCounter::from_u8(cc & 0x0f).unwrap();
+    let pes = PesHeader {
+        stream_id: StreamId::new(stream_id),
+        priority: false,
+        data_alignment_indicator: true,
+        copyright: false,
+        original_or_copy: true,
+        pts: Timestamp::new(90_000),
+        dts: None,
+        escr: None,
+        header_data_length: 0,
+    };
+    let mut pkt = [0u8; TS_PACKET_SIZE];
+    write_pes_start(&mut pkt, hdr, None, &pes, declared_len, payload).unwrap();
+    pkt
+}
+
+fn pes_cont_pkt(pid: Pid, cc: u8, payload: &[u8]) -> [u8; 188] {
+    let mut hdr = PacketHeader::new(pid);
+    hdr.continuity_counter = mpegts_kit::ContinuityCounter::from_u8(cc & 0x0f).unwrap();
+    let mut pkt = [0u8; TS_PACKET_SIZE];
+    write_pes_continuation(&mut pkt, hdr, payload).unwrap();
+    pkt
+}
+
+#[test]
+fn sync_loss_duplicate_and_gap_recovery() {
+    let pid = Pid::new(256).unwrap();
+    let mut wire = Vec::new();
+    wire.extend_from_slice(b"\x01\x02\x03");
+    wire.extend_from_slice(&build_tables(pid, StreamType::AdtsAac));
+    let mut null = [0u8; 188];
+    write_null_packet(&mut null);
+    wire.extend_from_slice(&null);
+
+    let p1 = pes_start_pkt(pid, 0, 0xc0, 12, &[1, 2, 3, 4]);
+    wire.extend_from_slice(&p1);
+    wire.extend_from_slice(&p1); // Exact duplicate retransmission is silently skipped.
+    // CC jump from 0 to 2 resets open unbounded/pending state and emits new packet cleanly.
+    let p2 = pes_start_pkt(pid, 2, 0xc0, 12, &[5, 6, 7, 8]);
+    wire.extend_from_slice(&p2);
+
+    let mut demux = Demuxer::with_defaults();
+    let mut resets = 0usize;
+    let mut payloads = Vec::new();
+    for chunk in wire.chunks(17) {
+        demux
+            .push(chunk, |ev| -> Result<(), ()> {
+                match ev {
+                    DemuxEvent::Reset { .. } => resets += 1,
+                    DemuxEvent::Pes(pes) => payloads.push(pes.data.to_vec()),
+                    DemuxEvent::Program(_) | DemuxEvent::PacketDropped => {}
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let report = demux.finish(false, |_| Ok::<(), ()>(())).unwrap();
+    assert_eq!(report, mpegts_kit::FinishReport::default());
+    assert_eq!(resets, 2); // Leading garbage + CC gap.
+    assert_eq!(demux.dropped_packets(), 2);
+    assert_eq!(payloads, vec![vec![1, 2, 3, 4], vec![5, 6, 7, 8]]);
+}
+
+#[test]
+fn pes_limits_enforce_single_and_aggregate_caps_atomically() {
+    let pid = Pid::new(256).unwrap();
+    let mut demux = Demuxer::new(DemuxConfig {
+        max_input_bytes: 1024 * 1024,
+        max_pes_bytes: 300,
+        max_pending_pes_bytes: 400,
+        max_reusable_pes_capacity: 512,
+    });
+    demux
+        .push(&build_tables(pid, StreamType::H264), |_| Ok::<(), ()>(()))
+        .unwrap();
+    demux
+        .push(&pes_start_pkt(pid, 0, 0xe0, 0, &[0xaa; 170]), |_| {
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    assert_eq!(demux.pending_bytes(), 170);
+    // Transiently adding a 250-byte start would exceed 400 bytes aggregate limit.
+    let err = demux
+        .push(&pes_start_pkt(pid, 1, 0xe0, 258, &[0xbb; 10]), |_| {
+            Ok::<(), ()>(())
+        })
+        .unwrap_err();
+    assert_eq!(err, DemuxError::LimitExceeded);
+    assert!(demux.is_failed());
+    assert_eq!(demux.pending_bytes(), 0);
+}
+
+#[test]
+fn clean_close_trims_only_incomplete_audio_tail() {
+    let pid = Pid::new(257).unwrap();
+    let mut wire = build_tables(pid, StreamType::AdtsAac);
+    wire.extend_from_slice(&pes_start_pkt(pid, 0, 0xc0, 20, &[1, 2, 3, 4]));
+
+    let mut strict = Demuxer::with_defaults();
+    strict.push(&wire, |_| Ok::<(), ()>(())).unwrap();
+    let strict_rep = strict.finish(false, |_| Ok::<(), ()>(())).unwrap();
+    assert!(strict_rep.truncated_bounded_pes);
+    assert!(!strict_rep.trimmed_audio_tail);
+    assert_eq!(strict.dropped_packets(), 1);
+
+    let mut clean = Demuxer::with_defaults();
+    clean.push(&wire, |_| Ok::<(), ()>(())).unwrap();
+    let clean_rep = clean.finish(true, |_| Ok::<(), ()>(())).unwrap();
+    assert!(!clean_rep.truncated_bounded_pes);
+    assert!(clean_rep.trimmed_audio_tail);
+    assert_eq!(clean.dropped_packets(), 0);
+
+    // Bounded completion spanning two packets still delivers cleanly.
+    let mut wire2 = build_tables(pid, StreamType::AdtsAac);
+    wire2.extend_from_slice(&pes_start_pkt(pid, 0, 0xc0, 20, &[1, 2, 3, 4, 5, 6]));
+    wire2.extend_from_slice(&pes_cont_pkt(pid, 1, &[7, 8, 9, 10, 11, 12]));
+    let mut out = Vec::new();
+    let mut ok = Demuxer::with_defaults();
+    ok.push(&wire2, |ev| -> Result<(), ()> {
+        if let DemuxEvent::Pes(p) = ev {
+            out.push(p.data.to_vec());
+        }
+        Ok(())
+    })
+    .unwrap();
+    let rep = ok.finish(false, |_| Ok::<(), ()>(())).unwrap();
+    assert!(!rep.truncated_bounded_pes);
+    assert_eq!(out, vec![vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]]);
+}
+
+#[test]
+fn multi_packet_psi_reassembly_works() {
+    let pmt_pid = Pid::new(0x1000).unwrap();
+    let mut demux = Demuxer::with_defaults();
+    let mut pat = [0u8; 188];
+    write_pat(
+        &mut pat,
+        PacketHeader::new(Pid::PAT),
+        1,
+        0,
+        &[PatEntry {
+            program_number: 1,
+            pid: pmt_pid,
+        }],
+    )
+    .unwrap();
+    demux.push(&pat, |_| Ok::<(), ()>(())).unwrap();
+
+    // Build a valid PMT with 36 streams (>184 bytes) so it spans two TS packets.
+    let mut section = vec![
+        0x02, 0xb0, 0x00, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x00, 0xf0, 0x00,
+    ];
+    for i in 0..36u16 {
+        let pid = 0x0100 + i;
+        section.extend_from_slice(&[0x1b, 0xe0 | ((pid >> 8) as u8), pid as u8, 0xf0, 0x00]);
+    }
+    let slen = (section.len() - 3 + 4) as u16;
+    section[1] = 0xb0 | ((slen >> 8) as u8 & 0x0f);
+    section[2] = slen as u8;
+    let crc = mpegts_kit::crc::crc32_mpeg2(&section);
+    section.extend_from_slice(&crc.to_be_bytes());
+    assert!(section.len() > 183);
+
+    let mut pkt1 = [0xffu8; 188];
+    pkt1[..5].copy_from_slice(&[0x47, 0x50, 0x00, 0x10, 0x00]);
+    pkt1[5..].copy_from_slice(&section[..183]);
+
+    let mut pkt2 = [0xffu8; 188];
+    pkt2[..4].copy_from_slice(&[0x47, 0x10, 0x00, 0x11]);
+    let rem = &section[183..];
+    pkt2[4..4 + rem.len()].copy_from_slice(rem);
+
+    let mut seen_streams = 0usize;
+    demux
+        .push(&[pkt1, pkt2].concat(), |ev| -> Result<(), ()> {
+            if let DemuxEvent::Program(prog) = ev {
+                seen_streams = prog.streams.len();
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen_streams, 36);
+}
