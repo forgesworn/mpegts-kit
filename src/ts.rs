@@ -1,5 +1,8 @@
 //! ISO/IEC 13818-1 (H.222.0) transport packet types, parser and 188-byte writers.
 
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
 use crate::crc::crc32_mpeg2;
 use crate::pes::PesHeader;
 use crate::psi::{PatEntry, PmtStream};
@@ -606,6 +609,89 @@ pub fn write_pes_start(
         return Err(WriteError::InvalidField);
     }
     dst_payload.copy_from_slice(payload);
+    Ok(())
+}
+
+/// Appends a PES continuation packet (`1..=184` payload bytes) directly onto `out` without an
+/// intermediate `[0u8; 188]` copy. `out` is left untouched on error.
+#[cfg(feature = "alloc")]
+pub fn push_pes_continuation(
+    out: &mut Vec<u8>,
+    header: PacketHeader,
+    payload: &[u8],
+) -> Result<(), WriteError> {
+    if payload.is_empty() || payload.len() > 184 {
+        return Err(WriteError::InvalidPayloadLength);
+    }
+    let stuffing = 184 - payload.len();
+    let hdr = header.encode(false, stuffing != 0, true);
+    out.reserve(TS_PACKET_SIZE);
+    out.extend_from_slice(&hdr);
+    if stuffing != 0 {
+        out.push((stuffing - 1) as u8);
+        if stuffing > 1 {
+            out.push(0x00);
+            if stuffing > 2 {
+                out.resize(out.len() + (stuffing - 2), 0xff);
+            }
+        }
+    }
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+/// Appends a PES start packet (`PUSI = 1`) directly onto `out` without an intermediate `[0u8; 188]`
+/// copy. `out` is left untouched on error.
+#[cfg(feature = "alloc")]
+pub fn push_pes_start(
+    out: &mut Vec<u8>,
+    header: PacketHeader,
+    adaptation: Option<StartAdaptation>,
+    pes: &PesHeader,
+    pes_packet_len: u16,
+    payload: &[u8],
+) -> Result<(), WriteError> {
+    let adapt = adaptation.unwrap_or_default();
+    let adapt_min = adapt.min_bytes();
+    let pes_len = pes.encoded_len();
+    let needed = adapt_min
+        .checked_add(pes_len)
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(WriteError::CapacityExceeded)?;
+    if needed > 184 {
+        return Err(WriteError::CapacityExceeded);
+    }
+    let mut pes_buf = [0u8; 184];
+    let Some(dst_pes) = pes_buf.get_mut(..pes_len) else {
+        return Err(WriteError::CapacityExceeded);
+    };
+    let written = pes.write_into(pes_packet_len, dst_pes)?;
+    if written != pes_len {
+        return Err(WriteError::InvalidField);
+    }
+    let Some(pes_bytes) = pes_buf.get(..written) else {
+        return Err(WriteError::InvalidField);
+    };
+    let adapt_len = 184 - pes_len - payload.len();
+    let hdr = header.encode(true, adapt_len != 0, true);
+    out.reserve(TS_PACKET_SIZE);
+    out.extend_from_slice(&hdr);
+    if adapt_len != 0 {
+        out.push((adapt_len - 1) as u8);
+        if adapt_len > 1 {
+            out.push(adapt.flags());
+            let mut filler = adapt_len - 2;
+            if let Some(pcr) = adapt.pcr {
+                out.extend_from_slice(&pcr.encode());
+                filler -= 6;
+            }
+            if filler > 0 {
+                out.resize(out.len() + filler, 0xff);
+            }
+        }
+    }
+    out.extend_from_slice(pes_bytes);
+    out.extend_from_slice(payload);
     Ok(())
 }
 

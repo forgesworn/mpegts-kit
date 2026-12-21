@@ -227,3 +227,81 @@ fn multi_packet_psi_reassembly_works() {
         .unwrap();
     assert_eq!(seen_streams, 36);
 }
+
+#[test]
+fn push_pes_helpers_match_stack_writers_and_leave_vec_untouched_on_error() {
+    use mpegts_kit::{Pcr, StartAdaptation, WriteError, push_pes_continuation, push_pes_start};
+
+    let pid = Pid::new(0x0100).unwrap();
+    let hdr = PacketHeader::new(pid);
+
+    for len in [1usize, 2, 3, 183, 184] {
+        let payload: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(7)).collect();
+        let mut stack = [0u8; TS_PACKET_SIZE];
+        write_pes_continuation(&mut stack, hdr, &payload).unwrap();
+        let mut vec_out = vec![0xaa, 0xbb];
+        push_pes_continuation(&mut vec_out, hdr, &payload).unwrap();
+        assert_eq!(&vec_out[2..], &stack);
+    }
+
+    let mut untouched = vec![0x11, 0x22];
+    assert_eq!(
+        push_pes_continuation(&mut untouched, hdr, &[]),
+        Err(WriteError::InvalidPayloadLength)
+    );
+    assert_eq!(untouched, vec![0x11, 0x22]);
+
+    let adaptations = [
+        None,
+        Some(StartAdaptation {
+            discontinuity: true,
+            random_access: false,
+            pcr: None,
+        }),
+        Some(StartAdaptation {
+            discontinuity: false,
+            random_access: true,
+            pcr: Some(Pcr::from_90khz(180_000)),
+        }),
+    ];
+    for adapt in adaptations {
+        let min_adp = adapt.map_or(0, |a| if a.pcr.is_some() { 8 } else { 2 });
+        let pes = PesHeader {
+            stream_id: StreamId::new(0xe0),
+            priority: false,
+            data_alignment_indicator: true,
+            copyright: false,
+            original_or_copy: true,
+            pts: Timestamp::new(90_000),
+            dts: Timestamp::new(87_000),
+            escr: None,
+            header_data_length: 0,
+        };
+        let max_payload = 184 - pes.encoded_len() - min_adp;
+        for len in [0usize, 1, max_payload.saturating_sub(1), max_payload] {
+            let payload: Vec<u8> = (0..len).map(|i| i as u8 ^ 0x5a).collect();
+            let mut stack = [0u8; TS_PACKET_SIZE];
+            write_pes_start(&mut stack, hdr, adapt, &pes, 0, &payload).unwrap();
+            let mut vec_out = vec![0x33];
+            push_pes_start(&mut vec_out, hdr, adapt, &pes, 0, &payload).unwrap();
+            assert_eq!(&vec_out[1..], &stack);
+        }
+    }
+
+    let invalid_pes = PesHeader {
+        stream_id: StreamId::new(0xe0),
+        priority: false,
+        data_alignment_indicator: true,
+        copyright: false,
+        original_or_copy: true,
+        pts: None,
+        dts: Timestamp::new(90_000),
+        escr: None,
+        header_data_length: 0,
+    };
+    assert_eq!(
+        push_pes_start(&mut untouched, hdr, None, &invalid_pes, 0, &[1, 2, 3]),
+        Err(WriteError::InvalidField)
+    );
+    assert_eq!(untouched, vec![0x11, 0x22]);
+}

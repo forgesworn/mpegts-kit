@@ -51,6 +51,8 @@ pub use ts::{
     signed_delta, write_null_packet, write_pat, write_pcr, write_pes_continuation, write_pes_start,
     write_pmt,
 };
+#[cfg(feature = "alloc")]
+pub use ts::{push_pes_continuation, push_pes_start};
 
 /// Errors reported while parsing MPEG-TS, PSI or PES bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
