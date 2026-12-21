@@ -21,7 +21,7 @@ pub const DEFAULT_MAX_REUSABLE_PES_CAPACITY: usize = 512 * 1024;
 const MAX_FREE_BUFS: usize = 4;
 const MAX_PMT_PIDS: usize = 16;
 
-/// Resource bounds for [`Demuxer`].
+/// Resource bounds and flush behaviour for [`Demuxer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DemuxConfig {
     /// Maximum accepted slice size combined with any trailing partial packet (`<= 8 MiB` default).
@@ -32,6 +32,8 @@ pub struct DemuxConfig {
     pub max_pending_pes_bytes: usize,
     /// Maximum allocation capacity retained in the internal reusable buffer pool (`512 KiB` default).
     pub max_reusable_pes_capacity: usize,
+    /// Hold completed bounded PES packets until the next `PUSI = 1` on that PID or [`Demuxer::finish`].
+    pub defer_bounded_pes_flush: bool,
 }
 
 impl Default for DemuxConfig {
@@ -41,6 +43,7 @@ impl Default for DemuxConfig {
             max_pes_bytes: DEFAULT_MAX_PES_BYTES,
             max_pending_pes_bytes: DEFAULT_MAX_PENDING_PES_BYTES,
             max_reusable_pes_capacity: DEFAULT_MAX_REUSABLE_PES_CAPACITY,
+            defer_bounded_pes_flush: false,
         }
     }
 }
@@ -812,13 +815,13 @@ impl Demuxer {
 
         if let Some(prev) = prev_pes {
             self.pending_bytes = self.pending_bytes.saturating_sub(prev.reserved);
-            if prev.expected.is_none() {
+            if prev.expected.is_none() || prev.expected == Some(prev.buf.len()) {
                 let event = PesPacket {
                     pid,
                     stream_type,
                     header: prev.header,
                     data: &prev.buf,
-                    expected_payload: None,
+                    expected_payload: prev.expected,
                 };
                 let res = on_event(DemuxEvent::Pes(event));
                 self.recycle_buf(prev.buf);
@@ -831,7 +834,9 @@ impl Demuxer {
             }
         }
 
-        if parsed.expected_payload == Some(parsed.payload.len()) {
+        if !self.config.defer_bounded_pes_flush
+            && parsed.expected_payload == Some(parsed.payload.len())
+        {
             let event = PesPacket {
                 pid,
                 stream_type,
@@ -920,7 +925,7 @@ impl Demuxer {
             };
             open.buf.extend_from_slice(bytes);
             open.reserved = new_reserved;
-            if open.expected == Some(open.buf.len()) {
+            if !self.config.defer_bounded_pes_flush && open.expected == Some(open.buf.len()) {
                 state.pes.take()
             } else {
                 None

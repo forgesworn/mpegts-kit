@@ -115,6 +115,7 @@ fn pes_limits_enforce_single_and_aggregate_caps_atomically() {
         max_pes_bytes: 300,
         max_pending_pes_bytes: 400,
         max_reusable_pes_capacity: 512,
+        ..DemuxConfig::default()
     });
     demux
         .push(&build_tables(pid, StreamType::H264), |_| Ok::<(), ()>(()))
@@ -304,4 +305,104 @@ fn push_pes_helpers_match_stack_writers_and_leave_vec_untouched_on_error() {
         Err(WriteError::InvalidField)
     );
     assert_eq!(untouched, vec![0x11, 0x22]);
+}
+
+#[test]
+fn deferred_bounded_pes_flushes_on_next_pusi_or_finish() {
+    let pid = Pid::new(258).unwrap();
+    let cfg = DemuxConfig {
+        defer_bounded_pes_flush: true,
+        ..DemuxConfig::default()
+    };
+
+    // Single-packet and multi-packet bounded PES stay buffered until next PUSI or finish.
+    let mut demux = Demuxer::new(cfg);
+    let mut out = Vec::new();
+    demux
+        .push(
+            &build_tables(pid, StreamType::AdtsAac),
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+    demux
+        .push(
+            &pes_start_pkt(pid, 0, 0xc0, 12, &[1, 2, 3, 4]),
+            |ev| -> Result<(), ()> {
+                if let DemuxEvent::Pes(p) = ev {
+                    out.push(p.data.to_vec());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(out.is_empty());
+
+    // Multi-packet bounded PES on same PID flushes the first bounded PES, then buffers until finish.
+    let mut two_pkt = Vec::new();
+    two_pkt.extend_from_slice(&pes_start_pkt(pid, 1, 0xc0, 20, &[5, 6, 7, 8, 9, 10]));
+    two_pkt.extend_from_slice(&pes_cont_pkt(pid, 2, &[11, 12, 13, 14, 15, 16]));
+    demux
+        .push(&two_pkt, |ev| -> Result<(), ()> {
+            if let DemuxEvent::Pes(p) = ev {
+                out.push(p.data.to_vec());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(out, vec![vec![1, 2, 3, 4]]);
+
+    let rep = demux
+        .finish(true, |ev| -> Result<(), ()> {
+            if let DemuxEvent::Pes(p) = ev {
+                out.push(p.data.to_vec());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(rep, mpegts_kit::FinishReport::default());
+    assert_eq!(
+        out,
+        vec![
+            vec![1, 2, 3, 4],
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+        ]
+    );
+
+    // Sync loss discards a buffered complete deferred PES; clean close still trims only incomplete tails.
+    let mut lost = Demuxer::new(cfg);
+    let mut lost_out = Vec::new();
+    lost.push(
+        &build_tables(pid, StreamType::AdtsAac),
+        |_| Ok::<(), ()>(()),
+    )
+    .unwrap();
+    lost.push(&pes_start_pkt(pid, 0, 0xc0, 12, &[9, 9, 9, 9]), |_| {
+        Ok::<(), ()>(())
+    })
+    .unwrap();
+    lost.push(b"\x01\x02", |_| Ok::<(), ()>(())).unwrap();
+    lost.finish(true, |ev| -> Result<(), ()> {
+        if let DemuxEvent::Pes(p) = ev {
+            lost_out.push(p.data.to_vec());
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(lost_out.is_empty());
+
+    let mut incomplete = Demuxer::new(cfg);
+    incomplete
+        .push(
+            &build_tables(pid, StreamType::AdtsAac),
+            |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+    incomplete
+        .push(&pes_start_pkt(pid, 0, 0xc0, 20, &[1, 2, 3, 4]), |_| {
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    let trim_rep = incomplete.finish(true, |_| Ok::<(), ()>(())).unwrap();
+    assert!(trim_rep.trimmed_audio_tail);
+    assert!(!trim_rep.truncated_bounded_pes);
 }
