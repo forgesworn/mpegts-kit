@@ -1,13 +1,18 @@
 [package]
 name = "mpegts-kit"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["TheCryptoDonkey"]
 edition = "2024"
 rust-version = "1.94"
 description = "Sans-IO bounded MPEG-TS demuxer and zero-allocation 188-byte packet writer for live media"
 license = "MIT"
 repository = "https://github.com/forgesworn/mpegts-kit"
-publish = false
+homepage = "https://github.com/forgesworn/mpegts-kit"
+readme = "README.md"
+keywords = ["mpeg-ts", "mpegts", "streaming", "live", "no-std"]
+categories = ["multimedia::video", "multimedia::encoding", "no-std"]
+exclude = [".github/*", "scripts/*"]
+publish = true
 
 [features]
 default = ["alloc"]
