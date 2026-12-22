@@ -8,6 +8,17 @@ and has zero third-party dependencies, including build and test dependencies.
 Its default `alloc` feature enables the stateful push [`Demuxer`]. Disable default
 features for zero-allocation stack-buffered packet parsing and 188-byte writing.
 
+## Using the source release
+
+With Rust 1.94 or later, add the crates.io dependency or the tagged source:
+
+```toml
+[dependencies]
+mpegts-kit = "0.1"
+# Or pin the tagged source release directly:
+# mpegts-kit = { git = "https://github.com/forgesworn/mpegts-kit.git", tag = "v0.1.1" }
+```
+
 ## Capabilities
 
 - **Transport packets & PCR:** zero-copy 188-byte packet parsing (`Packet::parse`),
